@@ -34,6 +34,7 @@ const CHANGELOG: { version: string; date: string; items: string[] }[] = [
       "旧的 /f/<id>?dl=1 继续可用，之前发出去的链接不会失效",
       "首页右上角显示版本号，点开可以看这份更新日志",
       "新增 GET /version，返回版本号、构建日期和进程启动时间，用来确认部署是否真的生效",
+      "登录页底部也显示版本号，不用登录就能确认部署；登录页和管理页都加了 no-store，不再被缓存",
     ],
   },
   {
@@ -535,7 +536,8 @@ async function renderHome(url?: URL): Promise<Response> {
 </script>
 </body>
 </html>`;
-  return new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } });
+  // 管理页带登录态、内容每次都变，绝不能被浏览器或 CDN 缓存（否则会把别人的管理页缓存出去，版本号也会看着是旧的）
+  return new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
 }
 
 async function handleUpload(req: Request): Promise<Response> {
@@ -638,6 +640,8 @@ function renderLoginPage(wrong = false): Response {
   input:focus { border-color:#00ff9d; }
   button { margin-top:14px; width:100%; background:#00ff9d; color:#04140c; border:0; border-radius:6px; padding:11px; font:inherit; font-weight:700; cursor:pointer; }
   .err { color:#ff6b6b; font-size:12px; margin-top:12px; min-height:16px; }
+  .foot { padding:9px 14px; border-top:1px solid #123527; text-align:center; font-size:11.5px; color:#4d6b60; letter-spacing:.4px; }
+  .foot b { color:#00ff9d; font-weight:400; }
 </style>
 </head>
 <body>
@@ -652,10 +656,12 @@ function renderLoginPage(wrong = false): Response {
     </form>
     <div class="err">${wrong ? "[ERROR] 密码不对，再试一次" : ""}</div>
   </div>
+  <div class="foot">v<b>${APP_VERSION}</b> · ${APP_BUILD} 构建</div>
 </div>
 </body>
 </html>`;
-  return new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } });
+  // 登录页也带版本号，方便不进后台就能确认部署生效没有；同样不缓存，免得看到旧版本号
+  return new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
 }
 
 async function handleLogin(req: Request): Promise<Response> {
