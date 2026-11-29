@@ -16,13 +16,20 @@ const s3 = new Bun.S3Client({
 const MAX_FILE_SIZE = 1024 * 1024 * 1024; // 单个文件上限 1GB（流式传输，不占内存）
 
 // 当前版本号：发版时和 package.json 的 version 一起改，首页右上角会显示，用来确认部署到底生效没有
-const APP_VERSION = "1.2.0";
+const APP_VERSION = "1.2.1";
 const APP_BUILD = "2026-11-29";
 // 进程启动时间：GET /version 会返回它。部署后如果这个时间没变，说明服务根本没重启，代码也就没更新
 const STARTED_AT = new Date().toISOString();
 
 // 更新日志：新版本往数组最前面加，首页点版本号就能看到。只写用户能感知的变化
 const CHANGELOG: { version: string; date: string; items: string[] }[] = [
+  {
+    version: "1.2.1",
+    date: "2026-11-29",
+    items: [
+      "支持 HEAD 请求：之前用 HEAD 探测首页会返回 404，部分监控会把站点误判成挂掉",
+    ],
+  },
   {
     version: "1.2.0",
     date: "2026-11-29",
@@ -1068,7 +1075,18 @@ Bun.serve({
   idleTimeout: 120,
   // Bun 默认只接受 128MB 以内的请求体，放宽到 1GB 上限
   maxRequestBodySize: MAX_FILE_SIZE + 1024 * 1024,
-  async fetch(req) {
+  async fetch(req0) {
+    // HEAD 只取头：内部按 GET 走一遍路由，最后把 body 丢掉。
+    // 否则监控探针用 HEAD 探测会拿到 404，被误判成站点挂了。
+    const isHead = req0.method === "HEAD";
+    const res = await route(isHead ? new Request(req0.url, { method: "GET", headers: req0.headers }) : req0);
+    if (!isHead) return res;
+    return new Response(null, { status: res.status, headers: res.headers });
+  },
+});
+
+// 路由本体：从 fetch 里拆出来，让 HEAD 能复用 GET 的处理逻辑
+async function route(req: Request): Promise<Response> {
     const url = new URL(req.url);
     // 限流用的客户端地址：只认边缘代理透传的头。拿不到就留空，
     // 限流会直接放行——宁可少一层，也不能把所有人当成同一个 IP 锁死
@@ -1107,7 +1125,6 @@ Bun.serve({
       console.error(e);
       return new Response("服务器出错了，稍后再试", { status: 500 });
     }
-  },
-});
+}
 
 console.log("文件分享站已启动，端口 " + service.port());

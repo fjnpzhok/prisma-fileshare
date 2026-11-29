@@ -1,6 +1,6 @@
 {
   "name": "prisma-fileshare",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Prisma Compute 免费文件分享站",
   "scripts": {
     "build": "bun build src/server.ts --target=bun --outfile dist/server.mjs"
