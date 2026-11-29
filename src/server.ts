@@ -118,8 +118,9 @@ async function renderHome(url?: URL): Promise<Response> {
         </div>
         <div class="actions">
           ${canPreview ? `<button class="btn" onclick="preview('${f.id}','${k.tag}')">预览</button>` : ""}
-          <button class="btn primary" onclick="copyLink('${f.id}')">复制链接</button>
-          <a href="/f/${f.id}?dl=1"><button class="btn">下载</button></a>
+          <button class="btn primary" onclick="copyLink('${f.id}','page')" title="复制预览页链接：点开先看预览，再点下载">复制链接</button>
+          <button class="btn" onclick="copyLink('${f.id}','direct')" title="复制直链：对方点开就直接下载，不经过预览页${f.password ? "（有密码的文件会先要求输密码，解锁后自动开始下载）" : ""}">复制直链</button>
+          <a href="/d/${f.id}"><button class="btn">下载</button></a>
           ${f.password
             ? `<button class="btn" onclick="togglePw('${f.id}')" title="查看密码">👁</button><button class="btn" onclick="setFilePassword('${f.id}', true)">改密码</button>`
             : `<button class="btn" onclick="setFilePassword('${f.id}', false)">设密码</button>`}
@@ -262,7 +263,7 @@ async function renderHome(url?: URL): Promise<Response> {
     <div class="term-body">
       <div class="prompt"><span class="user">guest@fileshare</span>:<span class="path">~/share</span>$ ./fileshare --serve</div>
       <h1>文件分享站<span class="en">FILESHARE</span><span class="cursor"></span></h1>
-      <div class="tagline">// 上传文件生成分享链接，别人点开就能下载</div>
+      <div class="tagline">// 上传文件生成分享链接：发预览页让人先看，或发直链直接下载</div>
 
       <div class="usage">
         <div class="usage-top"><span>[STORAGE] 桶存储</span><span>已用 <b>${fmtSize(total)}</b> · 共 ${files.length} 个文件</span></div>
@@ -392,9 +393,12 @@ async function renderHome(url?: URL): Promise<Response> {
     xhr.onerror = () => { progress.style.display = 'none'; showToast('[ERROR] 上传失败，检查网络后重试'); };
     xhr.send(file);
   }
-  function copyLink(id) {
-    const url = location.origin + '/f/' + id;
-    navigator.clipboard.writeText(url).then(() => showToast('[OK] 链接已复制，发给别人就能下载'));
+  function copyLink(id, kind) {
+    // page = 预览页链接（/f/），direct = 直链（/d/，点开/粘到下载器就直接下载）
+    const url = location.origin + (kind === 'direct' ? '/d/' : '/f/') + id;
+    navigator.clipboard.writeText(url).then(() => {
+      showToast(kind === 'direct' ? '[OK] 直链已复制，对方点开就直接下载' : '[OK] 链接已复制，对方点开先看预览页');
+    });
   }
   function togglePw(id) {
     const el = document.getElementById('pw-' + id);
@@ -615,8 +619,9 @@ function handleLogout(): Response {
   });
 }
 
-// 有密码的文件，打开链接先看到这个输密码的页面
-function renderPasswordPage(id: string, name: string, wrong = false): Response {
+// 有密码的文件，打开链接先看到这个输密码的页面。
+// next 是解锁后要跳回的地址（分享页 /f/ 或直链 /d/），只认本文件自己的路径，防止被拿来做跳转。
+function renderPasswordPage(id: string, name: string, wrong = false, next?: string): Response {
   const html = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -644,6 +649,7 @@ function renderPasswordPage(id: string, name: string, wrong = false): Response {
     <div class="big">[LOCKED] 这个文件有密码</div>
     <div class="fname">${esc(name)}</div>
     <form method="post" action="/unlock/${id}">
+      <input type="hidden" name="next" value="${esc(next ?? `/f/${id}`)}">
       <input type="password" name="password" placeholder="输入分享密码" autofocus>
       <button type="submit">解锁下载</button>
     </form>
@@ -672,24 +678,28 @@ async function handleUnlock(id: string, req: Request): Promise<Response> {
   const f = rows[0]!;
   const isJson = (req.headers.get("content-type") ?? "").includes("application/json");
   let pw = "";
+  let next = "";
   if (isJson) {
     const body = (await req.json().catch(() => ({}))) as { password?: string };
     pw = body.password ?? "";
   } else {
     const form = await req.formData().catch(() => null);
     pw = String(form?.get("password") ?? "");
+    next = String(form?.get("next") ?? "");
   }
   // 新密码存明文直接比；旧版存的是哈希，也认（老文件不用重传）
   if (!f.password || (pw !== f.password && hashPassword(pw) !== f.password)) {
     if (isJson) return Response.json({ error: "密码不对" }, { status: 401 });
-    return renderPasswordPage(id, f.name, true);
+    return renderPasswordPage(id, f.name, true, next);
   }
   const cookie = `fs_unlock_${id}=${unlockToken(id, f.password)}; HttpOnly; Path=/; Max-Age=86400; SameSite=Lax`;
   if (isJson) return Response.json({ ok: true }, { headers: { "set-cookie": cookie } });
-  return new Response(null, { status: 303, headers: { location: `/f/${id}`, "set-cookie": cookie } });
+  // 只认这个文件自己的分享页或直链，其余一律回分享页（避免被当成任意跳转用）
+  const target = next === `/d/${id}` || next === `/f/${id}` ? next : `/f/${id}`;
+  return new Response(null, { status: 303, headers: { location: target, "set-cookie": cookie } });
 }
 
-// 分享链接打开的页面：先预览，再决定要不要下载（带 ?dl=1 才是直接下载）
+// 分享链接打开的页面：先预览，再决定要不要下载（要直接下载请用直链 /d/<id>）
 function renderSharePage(id: string, f: { name: string; mime: string; size: number; created_at: string }): Response {
   const k = fileKind(f.name);
   const canPreview = ["IMG", "VID", "AUD", "PDF"].includes(k.tag) || f.mime.startsWith("text/");
@@ -734,7 +744,7 @@ function renderSharePage(id: string, f: { name: string; mime: string; size: numb
     <div class="fname">${esc(f.name)}</div>
     <div class="fsub">${fmtSize(Number(f.size))} · ${new Date(f.created_at).toLocaleString("zh-CN", { hour12: false })}</div>
     <div class="prev">${previewHtml}</div>
-    <a class="dl" href="/f/${id}?dl=1">[↓] 下载文件</a>
+    <a class="dl" href="/d/${id}">[↓] 下载文件</a>
     <div class="foot">// 由文件分享站提供 · 知道链接的人都能打开</div>
   </div>
 </div>
@@ -743,7 +753,13 @@ function renderSharePage(id: string, f: { name: string; mime: string; size: numb
   return new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } });
 }
 
-async function handleDownload(id: string, req: Request, inline: boolean): Promise<Response> {
+// 三种取文件的方式：
+//   page     —— /f/<id>：打开预览页（带 ?dl=1 时退化成直接下载）
+//   inline   —— /view/<id>：浏览器内直接打开，给预览用
+//   download —— /d/<id>：直链，永远按附件下载，不经过任何页面
+type ServeMode = "page" | "inline" | "download";
+
+async function handleDownload(id: string, req: Request, mode: ServeMode): Promise<Response> {
   const rows = (await sql`SELECT name, mime, size, created_at, password FROM file_meta WHERE id = ${id}`) as {
     name: string;
     mime: string;
@@ -758,16 +774,18 @@ async function handleDownload(id: string, req: Request, inline: boolean): Promis
     const cookie = req.headers.get("cookie") ?? "";
     const token = cookie.match(new RegExp(`fs_unlock_${id}=([a-f0-9]+)`))?.[1];
     if (token !== unlockToken(id, f.password)) {
-      if (inline) return new Response("需要密码", { status: 401 });
-      return renderPasswordPage(id, f.name);
+      if (mode === "inline") return new Response("需要密码", { status: 401 });
+      // 直链也要能输密码：解锁后跳回 /d/<id>，这样直链照样是一步到位的下载
+      return renderPasswordPage(id, f.name, false, mode === "download" ? `/d/${id}` : `/f/${id}`);
     }
   }
   const obj = s3.file(id);
   if (!(await obj.exists())) return new Response("文件不存在", { status: 404 });
-  // 分享链接（/f/ 不带 dl）打开的是预览页；带 ?dl=1 或 /view/ 才真正传文件
-  if (!inline && !new URL(req.url).searchParams.has("dl")) return renderSharePage(id, f);
+  // 分享链接（/f/ 不带 dl）打开的是预览页；带 ?dl=1、/d/ 或 /view/ 才真正传文件
+  if (mode === "page" && !new URL(req.url).searchParams.has("dl")) return renderSharePage(id, f);
+  const inline = mode === "inline";
   const total = Number(f.size);
-  // /f/ 是下载（attachment），/view/ 是预览（inline，浏览器直接打开）
+  // /f/ 和 /d/ 是下载（attachment），/view/ 是预览（inline，浏览器直接打开）
   const disposition = `${inline ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(f.name)}`;
   // 视频预览要能拖进度条，浏览器会发 Range 请求，只返回请求的那一段
   const range = req.headers.get("range");
@@ -827,8 +845,9 @@ Bun.serve({
       if (req.method === "POST" && url.pathname === "/complete") return isAuthed(req) ? await handleComplete(req) : Response.json({ error: "需要先登录" }, { status: 401 });
       if (req.method === "POST" && url.pathname.startsWith("/set-file-password/")) return await handleSetFilePassword(url.pathname.slice(19), req);
       if (req.method === "POST" && url.pathname.startsWith("/unlock/")) return await handleUnlock(url.pathname.slice(8), req);
-      if (req.method === "GET" && url.pathname.startsWith("/f/")) return await handleDownload(url.pathname.slice(3), req, false);
-      if (req.method === "GET" && url.pathname.startsWith("/view/")) return await handleDownload(url.pathname.slice(6), req, true);
+      if (req.method === "GET" && url.pathname.startsWith("/f/")) return await handleDownload(url.pathname.slice(3), req, "page");
+      if (req.method === "GET" && url.pathname.startsWith("/d/")) return await handleDownload(url.pathname.slice(3), req, "download");
+      if (req.method === "GET" && url.pathname.startsWith("/view/")) return await handleDownload(url.pathname.slice(6), req, "inline");
       if (req.method === "POST" && url.pathname.startsWith("/delete/")) {
         if (!isAuthed(req)) return Response.json({ error: "需要先登录" }, { status: 401 });
         const id = url.pathname.slice(8);
