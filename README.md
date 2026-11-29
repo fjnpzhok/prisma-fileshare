@@ -14,6 +14,8 @@
 6. 点 **Create project and continue** 开始构建；出现黄色提醒时点 **Finish setup**，把 Prisma 发来的合并请求合并掉。
 7. 等状态变成 **Live**，点开访问链接，就是你的文件分享站。
 
+之后每次 push 都会触发 `.github/workflows/prisma-deploy.yml` 自动部署。跑完在 Actions 的这次 run 页面下方会有一张「部署结果」表，列出 `outcome`、`build-id` 和**实际部署到的地址**——`outcome` 不是 `succeeded` 就说明这次没真正部署，线上不会更新（这个 action 拿不到凭据时会「跳过」但退出码仍是 0，容易误判成成功）。
+
 ## 使用
 
 - 把文件拖进页面（或点击选择），上传成功后列表里有两个复制按钮：

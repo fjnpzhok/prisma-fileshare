@@ -27,6 +27,30 @@ jobs:
         with:
           bun-version: 1.3.13
       - uses: prisma/cloud-deploy-action@v1
+        id: deploy
         with:
           module: module.ts
           build-command: npm run build
+      # 这个 action 在拿不到 OIDC 凭据时会「跳过」但仍然退出 0，
+      # 表现就是「CI 成功但线上没变」。把结果打出来，以后一眼能看出到底部署到哪了。
+      - name: 部署结果
+        if: always()
+        run: |
+          echo "outcome : ${{ steps.deploy.outputs.outcome }}"
+          echo "build-id: ${{ steps.deploy.outputs.build-id }}"
+          echo "url     : ${{ steps.deploy.outputs.url }}"
+          echo "urls    : ${{ steps.deploy.outputs.urls }}"
+          {
+            echo "### 部署结果"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "|---|---|"
+            echo "| outcome | \`${{ steps.deploy.outputs.outcome }}\` |"
+            echo "| build-id | \`${{ steps.deploy.outputs.build-id }}\` |"
+            echo "| 根服务地址 | ${{ steps.deploy.outputs.url }} |"
+            echo "| 全部服务 | \`${{ steps.deploy.outputs.urls }}\` |"
+            echo ""
+            if [ "${{ steps.deploy.outputs.outcome }}" != "succeeded" ]; then
+              echo "> ⚠️ outcome 不是 succeeded，说明这次没有真正部署成功，线上代码不会更新。"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
