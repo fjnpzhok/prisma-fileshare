@@ -18,6 +18,8 @@ const MAX_FILE_SIZE = 1024 * 1024 * 1024; // 单个文件上限 1GB（流式传�
 // 当前版本号：发版时和 package.json 的 version 一起改，首页右上角会显示，用来确认部署到底生效没有
 const APP_VERSION = "1.1.0";
 const APP_BUILD = "2026-11-29";
+// 进程启动时间：GET /version 会返回它。部署后如果这个时间没变，说明服务根本没重启，代码也就没更新
+const STARTED_AT = new Date().toISOString();
 
 // 更新日志：新版本往数组最前面加，首页点版本号就能看到。只写用户能感知的变化
 const CHANGELOG: { version: string; date: string; items: string[] }[] = [
@@ -31,6 +33,7 @@ const CHANGELOG: { version: string; date: string; items: string[] }[] = [
       "有密码的文件走直链时，解锁后自动跳回直链开始下载，不用再点一次",
       "旧的 /f/<id>?dl=1 继续可用，之前发出去的链接不会失效",
       "首页右上角显示版本号，点开可以看这份更新日志",
+      "新增 GET /version，返回版本号、构建日期和进程启动时间，用来确认部署是否真的生效",
     ],
   },
   {
@@ -913,6 +916,13 @@ Bun.serve({
       if (req.method === "POST" && url.pathname === "/login") return await handleLogin(req);
       if (req.method === "POST" && url.pathname === "/logout") return handleLogout();
       if (req.method === "POST" && url.pathname === "/set-password") return await handleSetPassword(req);
+      // 版本探测：不用登录，返回版本号和进程启动时间，用来确认部署有没有真的生效
+      if (req.method === "GET" && url.pathname === "/version") {
+        return Response.json(
+          { version: APP_VERSION, build: APP_BUILD, startedAt: STARTED_AT },
+          { headers: { "cache-control": "no-store" } },
+        );
+      }
       // 管理区（首页、上传、删除）要先登录；没设登录密码时 isAuthed 直接放行
       if (req.method === "GET" && url.pathname === "/") return isAuthed(req) ? await renderHome(url) : renderLoginPage();
       if (req.method === "POST" && url.pathname === "/upload") return isAuthed(req) ? await handleUpload(req) : Response.json({ error: "需要先登录" }, { status: 401 });
