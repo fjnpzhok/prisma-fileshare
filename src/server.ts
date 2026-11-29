@@ -16,13 +16,26 @@ const s3 = new Bun.S3Client({
 const MAX_FILE_SIZE = 1024 * 1024 * 1024; // 单个文件上限 1GB（流式传输，不占内存）
 
 // 当前版本号：发版时和 package.json 的 version 一起改，首页右上角会显示，用来确认部署到底生效没有
-const APP_VERSION = "1.2.1";
+const APP_VERSION = "1.2.8";
 const APP_BUILD = "2026-11-29";
 // 进程启动时间：GET /version 会返回它。部署后如果这个时间没变，说明服务根本没重启，代码也就没更新
 const STARTED_AT = new Date().toISOString();
 
 // 更新日志：新版本往数组最前面加，首页点版本号就能看到。只写用户能感知的变化
 const CHANGELOG: { version: string; date: string; items: string[] }[] = [
+  {
+    version: "1.2.8",
+    date: "2026-11-29",
+    items: [
+      "补上内容安全策略（CSP）：禁止加载站外脚本、禁止被外部页面嵌入、禁止表单提交到站外，即使将来再出现注入点也执行不了",
+      "补上 HSTS 和 Permissions-Policy：强制走 HTTPS，并关掉摄像头/麦克风/定位等用不到的浏览器能力",
+      "上传的文件类型改成白名单校验后再入库，畸形或超长的类型值一律退回 application/octet-stream，避免污染下载响应头",
+      "直传登记接口收紧文件 ID 校验：只接受本站生成的 16 位 ID，重复登记返回 409 而不是报 500",
+      "分享密码长度加了上限，防止超长内容撑大数据库",
+      "文件解锁的密码比对改为恒定时间且不再泄露密码长度",
+      "密码页和分享页也加上 no-store，避免带跳转参数的页面被缓存",
+    ],
+  },
   {
     version: "1.2.1",
     date: "2026-11-29",
@@ -225,14 +238,53 @@ function inlineMime(mime: string): string | null {
   return null;
 }
 
+// 入库和出库都过一遍：类型必须是标准的 type/subtype。
+// 客户端声明什么就存什么的话，畸形值（含换行、超长）会被原样写进下载响应头。
+const MIME_RE = /^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}$/;
+function sanitizeMime(raw: unknown): string {
+  const m = String(raw ?? "").toLowerCase().split(";")[0]!.trim();
+  return MIME_RE.test(m) ? m : "application/octet-stream";
+}
+
+// 直传桶的地址要进 CSP 的 connect-src，否则浏览器会拦掉预签名 PUT
+const STORE_ORIGIN = (() => {
+  try {
+    return new URL(store.url).origin;
+  } catch {
+    // 拿不到就退成「所有 https」——比放行 http 安全，也不会因为配置差异把上传打死
+    return "https:";
+  }
+})();
+
+// 内容安全策略：脚本只认本站（页面确实用了内联脚本和 onclick，所以必须带 'unsafe-inline'），
+// 但站外脚本源、被嵌入、表单外发、base 改写、插件嵌入全部禁掉。
+const CSP = [
+  "default-src 'self'",
+  "img-src 'self' data: blob:",
+  "media-src 'self' blob:",
+  "style-src 'self' 'unsafe-inline'",
+  "script-src 'self' 'unsafe-inline'",
+  `connect-src 'self' ${STORE_ORIGIN}`,
+  "frame-src 'self'",
+  "frame-ancestors 'none'",
+  "base-uri 'none'",
+  "form-action 'self'",
+  "object-src 'none'",
+].join("; ");
+
 // 所有 HTML 页面共用的安全头：禁止 MIME 嗅探、禁止被别的站嵌进 iframe（点击劫持）、不泄露来源地址
 const HTML_HEADERS = {
   "content-type": "text/html; charset=utf-8",
   "x-content-type-options": "nosniff",
   "x-frame-options": "DENY",
   "referrer-policy": "no-referrer",
+  "content-security-policy": CSP,
+  "strict-transport-security": "max-age=31536000",
+  "permissions-policy": "camera=(), microphone=(), geolocation=(), payment=()",
+  "x-robots-tag": "noindex, nofollow",
 };
-// 文件响应至少禁止嗅探，防止浏览器把未知类型猜成可执行的
+// 文件响应至少禁止嗅探，防止浏览器把未知类型猜成可执行的。
+// 这里不加 CSP：/view/ 要能内联渲染 PDF，加 sandbox 反而会把预览弄坏。
 const FILE_HEADERS = { "x-content-type-options": "nosniff" };
 
 type FileRow = { id: string; name: string; mime: string; size: number; created_at: string; password: string | null };
@@ -668,7 +720,7 @@ async function handleUpload(req: Request): Promise<Response> {
     name = rawName;
   }
   name = name.slice(0, 255);
-  const mime = req.headers.get("x-file-type") || "application/octet-stream";
+  const mime = sanitizeMime(req.headers.get("x-file-type"));
   const declared = Number(req.headers.get("content-length") || 0);
   if (declared > MAX_FILE_SIZE) {
     return Response.json({ error: "文件超过 1GB 上限" }, { status: 413 });
@@ -729,13 +781,20 @@ async function handleUploadUrl(req: Request): Promise<Response> {
 // 直传完成后浏览器回来登记：确认文件真的在桶里，再把信息写进数据库
 async function handleComplete(req: Request): Promise<Response> {
   const body = (await req.json()) as { id?: string; name?: string; type?: string; size?: number };
-  const id = (body.id ?? "").trim().slice(0, 64);
-  const name = (body.name ?? "").trim().slice(0, 255);
-  if (!id || !name) return Response.json({ error: "缺少文件信息" }, { status: 400 });
+  const id = String(body.id ?? "").trim();
+  const name = String(body.name ?? "").trim().slice(0, 255);
+  // 只认本站生成的 16 位 ID：这个值会被直接当成桶里的对象键，
+  // 放任客户端传任意字符串等于让它决定写哪个 key
+  if (!/^[a-z0-9]{16}$/.test(id) || !name) {
+    return Response.json({ error: "缺少文件信息" }, { status: 400 });
+  }
   const obj = s3.file(id);
   if (!(await obj.exists())) return Response.json({ error: "文件还没传完" }, { status: 400 });
+  // 重复登记会撞主键，提前判掉，别让它变成 500
+  const dup = (await sql`SELECT 1 FROM file_meta WHERE id = ${id}`) as unknown[];
+  if (dup.length > 0) return Response.json({ error: "这个文件已经登记过了" }, { status: 409 });
   const size = obj.size > 0 ? obj.size : Number(body.size ?? 0);
-  await sql`INSERT INTO file_meta (id, name, mime, size) VALUES (${id}, ${name}, ${body.type || "application/octet-stream"}, ${size})`;
+  await sql`INSERT INTO file_meta (id, name, mime, size) VALUES (${id}, ${name}, ${sanitizeMime(body.type)}, ${size})`;
   return Response.json({ id, url: `/f/${id}` });
 }
 
@@ -884,14 +943,14 @@ function renderPasswordPage(id: string, name: string, wrong = false, next?: stri
 </div>
 </body>
 </html>`;
-  return new Response(html, { headers: { ...HTML_HEADERS } });
+  return new Response(html, { headers: { ...HTML_HEADERS, "cache-control": "no-store" } });
 }
 
 // 给某个文件设/改/取消分享密码（在文件卡片上操作；存明文，方便点小眼睛查看，忘了也能找回来）
 async function handleSetFilePassword(id: string, req: Request): Promise<Response> {
   if (!isAuthed(req)) return Response.json({ error: "需要先登录" }, { status: 401 });
   const body = (await req.json().catch(() => ({}))) as { password?: string };
-  const pw = (body.password ?? "").trim();
+  const pw = String(body.password ?? "").trim().slice(0, 128);
   const rows = (await sql`UPDATE file_meta SET password = ${pw || null} WHERE id = ${id} RETURNING id`) as { id: string }[];
   if (rows.length === 0) return Response.json({ error: "文件不存在" }, { status: 404 });
   return Response.json({ ok: true });
@@ -922,14 +981,19 @@ async function handleUnlock(id: string, req: Request, ip: string): Promise<Respo
     pw = String(form?.get("password") ?? "");
     next = String(form?.get("next") ?? "");
   }
-  // 新密码存明文直接比；旧版存的是哈希，也认（老文件不用重传）。比较走恒定时间，避免时序泄露
-  if (!f.password || (!timingSafeEq(pw, f.password) && !timingSafeEq(sha256Hex(pw), f.password))) {
+  // 新密码存明文直接比；旧版存的是哈希，也认（老文件不用重传）。
+  // 两边都先取 sha256 再比：长度恒为 64，比较耗时不随密码长度变化，不会泄露密码长度
+  const storedPw = f.password ?? "";
+  const pwOk =
+    storedPw !== "" &&
+    (timingSafeEq(sha256Hex(pw), sha256Hex(storedPw)) || timingSafeEq(sha256Hex(pw), storedPw));
+  if (!pwOk) {
     if (isJson) return Response.json({ error: "密码不对" }, { status: 401 });
     return renderPasswordPage(id, f.name, true, next);
   }
   clearRate(rateKey);
   const secure = new URL(req.url).protocol === "https:" ? "; Secure" : "";
-  const cookie = `fs_unlock_${id}=${unlockToken(id, f.password)}; HttpOnly; Path=/; Max-Age=86400; SameSite=Lax${secure}`;
+  const cookie = `fs_unlock_${id}=${unlockToken(id, storedPw)}; HttpOnly; Path=/; Max-Age=86400; SameSite=Lax${secure}`;
   if (isJson) return Response.json({ ok: true }, { headers: { "set-cookie": cookie } });
   // 只认这个文件自己的分享页或直链，其余一律回分享页（避免被当成任意跳转用）
   const target = next === `/d/${id}` || next === `/f/${id}` ? next : `/f/${id}`;
@@ -987,7 +1051,7 @@ function renderSharePage(id: string, f: { name: string; mime: string; size: numb
 </div>
 </body>
 </html>`;
-  return new Response(html, { headers: { ...HTML_HEADERS } });
+  return new Response(html, { headers: { ...HTML_HEADERS, "cache-control": "no-store" } });
 }
 
 // 三种取文件的方式：
@@ -1025,7 +1089,7 @@ async function handleDownload(id: string, req: Request, mode: ServeMode): Promis
   // 内联预览只放行白名单里的类型，其余一律当附件下载；这样 text/html、svg 就不可能在本站执行
   const inlineType = inline ? inlineMime(f.mime) : null;
   const useInline = inline && inlineType !== null;
-  const contentType = useInline ? inlineType! : f.mime;
+  const contentType = useInline ? inlineType! : sanitizeMime(f.mime);
   // /f/ 和 /d/ 是下载（attachment），/view/ 命中白名单才是预览（inline）
   const disposition = `${useInline ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(f.name)}`;
   // 视频预览要能拖进度条，浏览器会发 Range 请求，只返回请求的那一段
@@ -1120,10 +1184,16 @@ async function route(req: Request): Promise<Response> {
         await s3.delete(id);
         return Response.redirect(new URL("/", req.url), 303);
       }
-      return new Response("Not Found", { status: 404 });
+      return new Response("Not Found", {
+        status: 404,
+        headers: { "content-type": "text/plain; charset=utf-8", "x-content-type-options": "nosniff" },
+      });
     } catch (e) {
       console.error(e);
-      return new Response("服务器出错了，稍后再试", { status: 500 });
+      return new Response("服务器出错了，稍后再试", {
+        status: 500,
+        headers: { "content-type": "text/plain; charset=utf-8", "x-content-type-options": "nosniff" },
+      });
     }
 }
 
