@@ -15,6 +15,38 @@ const s3 = new Bun.S3Client({
 
 const MAX_FILE_SIZE = 1024 * 1024 * 1024; // 单个文件上限 1GB（流式传输，不占内存）
 
+// 当前版本号：发版时和 package.json 的 version 一起改，首页右上角会显示，用来确认部署到底生效没有
+const APP_VERSION = "1.1.0";
+const APP_BUILD = "2026-11-29";
+
+// 更新日志：新版本往数组最前面加，首页点版本号就能看到。只写用户能感知的变化
+const CHANGELOG: { version: string; date: string; items: string[] }[] = [
+  {
+    version: "1.1.0",
+    date: "2026-11-29",
+    items: [
+      "新增直链下载 /d/<id>：点开就直接开始下载，不经过预览页",
+      "文件卡片新增「复制直链」按钮，和原来的「复制链接」并排",
+      "分享页的「下载文件」按钮改用直链地址",
+      "有密码的文件走直链时，解锁后自动跳回直链开始下载，不用再点一次",
+      "旧的 /f/<id>?dl=1 继续可用，之前发出去的链接不会失效",
+      "首页右上角显示版本号，点开可以看这份更新日志",
+    ],
+  },
+  {
+    version: "1.0.0",
+    date: "2026-11-28",
+    items: [
+      "上传文件生成分享链接，文件存桶存储，元数据存 Postgres",
+      "分享页预览：图片/视频/音频/PDF/文本直接在页面里看，视频能拖进度条",
+      "每个文件可单独设分享密码，之前传的旧文件也能补设",
+      "网站登录密码：设置后管理区要登录，分享链接不受影响",
+      "大文件直传桶存储，绕开平台 60 秒请求限制，失败自动退回服务器转发",
+      "单文件上限 1GB，下载支持断点续传",
+    ],
+  },
+];
+
 await sql`
   CREATE TABLE IF NOT EXISTS file_meta (
     id TEXT PRIMARY KEY,
@@ -172,6 +204,22 @@ async function renderHome(url?: URL): Promise<Response> {
   .dot { width: 11px; height: 11px; border-radius: 50%; }
   .dot.r { background: #ff5f57; } .dot.y { background: #febc2e; } .dot.g { background: #28c840; }
   .term-title { margin-left: 8px; font-size: 12.5px; color: var(--dim); letter-spacing: .5px; }
+  .bar-right { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+  .ver { font-family: inherit; font-size: 11.5px; letter-spacing: .5px; color: var(--green); background: rgba(0,255,157,.08); border: 1px solid rgba(0,255,157,.4); border-radius: 999px; padding: 3px 10px; cursor: pointer; transition: all .15s; }
+  .ver:hover { background: rgba(0,255,157,.18); box-shadow: 0 0 12px rgba(0,255,157,.3); }
+  .cl-body { overflow: auto; padding: 18px 22px 22px; width: 100%; }
+  .cl-item { border: 1px solid var(--line); border-radius: 8px; padding: 13px 16px; margin-bottom: 12px; background: rgba(0,255,157,.02); }
+  .cl-item:last-child { margin-bottom: 0; }
+  .cl-item.now { border-color: rgba(0,255,157,.4); background: rgba(0,255,157,.05); }
+  .cl-ver { font-size: 13.5px; font-weight: 700; color: var(--green); letter-spacing: .5px; }
+  .cl-ver .d { font-weight: 400; font-size: 12px; color: var(--dim); margin-left: 9px; }
+  .cl-ver .now-tag { font-size: 11px; font-weight: 400; color: var(--cyan); border: 1px solid rgba(0,212,255,.45); border-radius: 4px; padding: 1px 6px; margin-left: 9px; }
+  .cl-item ul { list-style: none; margin-top: 9px; }
+  .cl-item li { position: relative; padding-left: 15px; font-size: 12.5px; line-height: 1.8; color: var(--text); }
+  .cl-item li::before { content: "-"; position: absolute; left: 0; color: var(--green); }
+  .cl-foot { margin-top: 14px; font-size: 11.5px; color: var(--dim); line-height: 1.8; }
+  .flink { color: var(--cyan); text-decoration: none; }
+  .flink:hover { text-decoration: underline; }
   .term-body { padding: 22px 22px 8px; }
   .prompt { font-size: 13px; color: var(--dim); margin-bottom: 6px; }
   .prompt .user { color: var(--green); }
@@ -258,7 +306,10 @@ async function renderHome(url?: URL): Promise<Response> {
     <div class="term-bar">
       <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>
       <span class="term-title">guest@fileshare: ~/share — bash</span>
-      ${adminPwHash ? `<form method="post" action="/logout" style="margin-left:auto"><button class="btn" type="submit">退出登录</button></form>` : ""}
+      <div class="bar-right">
+        <button class="ver" type="button" onclick="toggleChangelog()" title="当前版本 v${APP_VERSION}（${APP_BUILD}），点击查看更新日志">v${APP_VERSION}</button>
+        ${adminPwHash ? `<form method="post" action="/logout"><button class="btn" type="submit">退出登录</button></form>` : ""}
+      </div>
     </div>
     <div class="term-body">
       <div class="prompt"><span class="user">guest@fileshare</span>:<span class="path">~/share</span>$ ./fileshare --serve</div>
@@ -302,7 +353,7 @@ async function renderHome(url?: URL): Promise<Response> {
       <div class="list-title">ls ./files — 共 ${files.length} 个文件</div>
       ${cards}`}
 
-      <footer>// 知道链接的人都能上传和下载，别把网址到处公开<br>// 免费档每月下载流量 10GB，超了当月暂停、下月恢复</footer>
+      <footer>// 知道链接的人都能上传和下载，别把网址到处公开<br>// 免费档每月下载流量 10GB，超了当月暂停、下月恢复<br>// v${APP_VERSION} · ${APP_BUILD} 构建 · <a href="#" class="flink" onclick="toggleChangelog();return false">查看更新日志</a></footer>
     </div>
   </div>
 </div>
@@ -315,6 +366,24 @@ async function renderHome(url?: URL): Promise<Response> {
       <button class="pv-close" onclick="closePreview()" title="关闭">×</button>
     </div>
     <div class="pv-body" id="pv-body"></div>
+  </div>
+</div>
+<div id="changelog" class="pv-overlay" style="display:none">
+  <div class="pv-win">
+    <div class="term-bar">
+      <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>
+      <span class="term-title">cat CHANGELOG.md</span>
+      <button class="pv-close" onclick="toggleChangelog(false)" title="关闭">×</button>
+    </div>
+    <div class="cl-body">
+      ${CHANGELOG.map(
+        (c, i) => `<div class="cl-item${i === 0 ? " now" : ""}">
+        <div class="cl-ver">v${esc(c.version)}<span class="d">${esc(c.date)}</span>${i === 0 ? `<span class="now-tag">当前版本</span>` : ""}</div>
+        <ul>${c.items.map((it) => `<li>${esc(it)}</li>`).join("")}</ul>
+      </div>`,
+      ).join("")}
+      <div class="cl-foot">// 上游仓库有新版本时，在 GitHub 的 Fork 页面点 Sync fork 同步代码，推送后会自动重新部署</div>
+    </div>
   </div>
 </div>
 <script>
@@ -453,7 +522,13 @@ async function renderHome(url?: URL): Promise<Response> {
     document.getElementById('pv-body').innerHTML = '';
   }
   document.getElementById('preview').addEventListener('click', (e) => { if (e.target.id === 'preview') closePreview(); });
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closePreview(); });
+  function toggleChangelog(force) {
+    const el = document.getElementById('changelog');
+    const show = force === undefined ? el.style.display === 'none' : force;
+    el.style.display = show ? 'flex' : 'none';
+  }
+  document.getElementById('changelog').addEventListener('click', (e) => { if (e.target.id === 'changelog') toggleChangelog(false); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closePreview(); toggleChangelog(false); } });
 </script>
 </body>
 </html>`;
