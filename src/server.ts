@@ -16,13 +16,26 @@ const s3 = new Bun.S3Client({
 const MAX_FILE_SIZE = 1024 * 1024 * 1024; // 单个文件上限 1GB（流式传输，不占内存）
 
 // 当前版本号：发版时和 package.json 的 version 一起改，首页右上角会显示，用来确认部署到底生效没有
-const APP_VERSION = "1.1.0";
+const APP_VERSION = "1.2.0";
 const APP_BUILD = "2026-11-29";
 // 进程启动时间：GET /version 会返回它。部署后如果这个时间没变，说明服务根本没重启，代码也就没更新
 const STARTED_AT = new Date().toISOString();
 
 // 更新日志：新版本往数组最前面加，首页点版本号就能看到。只写用户能感知的变化
 const CHANGELOG: { version: string; date: string; items: string[] }[] = [
+  {
+    version: "1.2.0",
+    date: "2026-11-29",
+    items: [
+      "安全加固：上传的文件不再按客户端声明的类型直接内联渲染，HTML/SVG 一律降级，堵住「传个网页就在本站执行脚本」的口子",
+      "管理员登录改成随机会话：退出登录、改密码会立刻让旧会话失效；以前那个凭据可以由密码哈希推导出来，读到数据库就能伪造",
+      "登录和文件解锁加了失败次数限制，5 分钟内超过 10 次会暂时拒绝",
+      "管理员密码改用 Argon2id 存储，老的单轮 sha256 仍然认，登录一次后自动升级",
+      "分享文件 ID 从 10 位加长到 16 位（新上传生效，老链接不受影响）",
+      "页面补上防 MIME 嗅探、防 iframe 嵌入、不泄露来源地址的安全响应头",
+      "文件响应的 Range 解析加了边界校验，非法区间不再触发 500",
+    ],
+  },
   {
     version: "1.1.0",
     date: "2026-11-29",
@@ -63,12 +76,19 @@ await sql`
 // 分享密码：每个文件单独设，在文件卡片上改；存明文方便点小眼睛查看（旧版存的哈希也认）
 await sql`ALTER TABLE file_meta ADD COLUMN IF NOT EXISTS password TEXT`;
 
-function hashPassword(pw: string): string {
-  return new Bun.CryptoHasher("sha256").update(pw).digest("hex");
+function sha256Hex(s: string): string {
+  return new Bun.CryptoHasher("sha256").update(s).digest("hex");
 }
-// 解锁后发给浏览器的通行证：由文件 id + 密码哈希算出，改不了、猜不到
+// 恒定时间比较：避免按字符逐位比出来的时间差泄露密码信息
+function timingSafeEq(a: string, b: string): boolean {
+  const x = new TextEncoder().encode(a);
+  const y = new TextEncoder().encode(b);
+  if (x.length !== y.length) return false;
+  return crypto.timingSafeEqual(x, y);
+}
+// 解锁后发给浏览器的通行证：由文件 id + 密码算出，改不了、猜不到
 function unlockToken(id: string, pwHash: string): string {
-  return new Bun.CryptoHasher("sha256").update(`${id}:${pwHash}`).digest("hex");
+  return sha256Hex(`${id}:${pwHash}`);
 }
 
 // 网站登录密码（可选）：存在数据库里，在首页就能设置/修改，不用改代码。
@@ -80,14 +100,71 @@ async function loadAdminPw() {
   adminPwHash = rows.length ? rows[0]!.value : null;
 }
 await loadAdminPw();
-function adminToken(): string {
-  return new Bun.CryptoHasher("sha256").update(`admin:${adminPwHash}`).digest("hex");
+
+// 管理员密码用 Argon2id（Bun 内置），老的单轮 sha256 仍然认，验证通过后顺手升级
+const LEGACY_SHA256 = /^[a-f0-9]{64}$/;
+async function verifyAdminPw(pw: string, stored: string): Promise<boolean> {
+  if (LEGACY_SHA256.test(stored)) {
+    if (!timingSafeEq(sha256Hex(pw), stored)) return false;
+    // 顺手升级成 Argon2id；升级失败只影响下次，不该让这次登录挂掉
+    try {
+      const upgraded = await Bun.password.hash(pw);
+      adminPwHash = upgraded;
+      await sql`UPDATE site_config SET value = ${upgraded} WHERE key = 'admin_password'`;
+    } catch {}
+    return true;
+  }
+  try {
+    return await Bun.password.verify(pw, stored);
+  } catch {
+    // 存的值格式异常时当作验证失败，别抛出去变成 500
+    return false;
+  }
+}
+
+// 管理员会话：随机 token 存在服务端，能过期、能一次全踢。
+// 以前用的是「密码哈希的 sha256 派生值」，谁读到数据库就能直接算出 cookie，等于绕过密码。
+const sessions = new Map<string, number>();
+const SESSION_TTL = 7 * 864e5;
+function issueSession(): string {
+  const token = crypto.randomUUID().replace(/-/g, "");
+  sessions.set(token, Date.now() + SESSION_TTL);
+  // 顺手清掉过期会话，避免 Map 无限长
+  if (sessions.size > 1000) for (const [k, exp] of sessions) if (exp < Date.now()) sessions.delete(k);
+  return token;
+}
+function readSession(req: Request): string | null {
+  const token = (req.headers.get("cookie") ?? "").match(/fs_admin=([a-f0-9]{32})/)?.[1];
+  if (!token) return null;
+  const exp = sessions.get(token);
+  if (!exp || exp < Date.now()) {
+    sessions.delete(token);
+    return null;
+  }
+  return token;
 }
 function isAuthed(req: Request): boolean {
   if (!adminPwHash) return true;
-  const cookie = req.headers.get("cookie") ?? "";
-  const token = cookie.match(/fs_admin=([a-f0-9]+)/)?.[1];
-  return token === adminToken();
+  return readSession(req) !== null;
+}
+
+// 简单的进程内限流：只对登录/解锁这类需要猜密码的接口生效，上传下载完全不经过它。
+// ip 为空（拿不到真实客户端地址）时直接放行——宁可少一层防护，也不能把所有人算成一个桶误锁。
+const attempts = new Map<string, { n: number; until: number }>();
+function rateLimited(key: string, max = 10, windowMs = 5 * 60_000): boolean {
+  if (!key.includes(":") || key.split(":")[1] === "") return false;
+  const now = Date.now();
+  const rec = attempts.get(key);
+  if (!rec || rec.until < now) {
+    attempts.set(key, { n: 1, until: now + windowMs });
+    if (attempts.size > 5000) for (const [k, v] of attempts) if (v.until < now) attempts.delete(k);
+    return false;
+  }
+  rec.n += 1;
+  return rec.n > max;
+}
+function clearRate(key: string) {
+  attempts.delete(key);
 }
 
 function esc(s: string): string {
@@ -102,11 +179,13 @@ function fmtSize(n: number): string {
 }
 
 function newId(): string {
-  const chars = "abcdefghijklmnopqrstuvwxyz0123456789";
-  let id = "";
-  const buf = new Uint8Array(10);
+  // 32 个字符、长度 16 → 80 bit 熵。256 能被 32 整除，所以 b % 32 没有取模偏差
+  // （原来 36 进制下 256 % 36 余 4，前几个字符出现概率高一截，等于白丢熵）
+  const chars = "abcdefghijkmnpqrstuvwxyz23456789";
+  const buf = new Uint8Array(16);
   crypto.getRandomValues(buf);
-  for (const b of buf) id += chars[b % chars.length];
+  let id = "";
+  for (const b of buf) id += chars[b % 32];
   return id;
 }
 
@@ -122,6 +201,32 @@ function fileKind(name: string): { tag: string; cls: string } {
   if (["exe", "msi", "dmg", "apk"].includes(ext)) return { tag: "APP", cls: "app" };
   return { tag: "BIN", cls: "gen" };
 }
+
+// 内联展示白名单：只有这些类型允许浏览器在页面里直接渲染。
+// 关键点：text/html 和 image/svg+xml 都能执行脚本，绝不能让客户端指定的 MIME 原样生效，
+// 否则上传一个 .html/.svg 就能在本站同源下跑 JS，等于把管理员会话拱手让人。
+const INLINE_OK = new Set([
+  "image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp",
+  "video/mp4", "video/webm", "audio/mpeg", "audio/ogg", "audio/wav",
+  "application/pdf",
+]);
+function inlineMime(mime: string): string | null {
+  const m = (mime || "").toLowerCase().split(";")[0]!.trim();
+  if (INLINE_OK.has(m)) return m;
+  // 文本一律强制纯文本，浏览器就不会把它当 HTML 解析
+  if (m.startsWith("text/")) return "text/plain; charset=utf-8";
+  return null;
+}
+
+// 所有 HTML 页面共用的安全头：禁止 MIME 嗅探、禁止被别的站嵌进 iframe（点击劫持）、不泄露来源地址
+const HTML_HEADERS = {
+  "content-type": "text/html; charset=utf-8",
+  "x-content-type-options": "nosniff",
+  "x-frame-options": "DENY",
+  "referrer-policy": "no-referrer",
+};
+// 文件响应至少禁止嗅探，防止浏览器把未知类型猜成可执行的
+const FILE_HEADERS = { "x-content-type-options": "nosniff" };
 
 type FileRow = { id: string; name: string; mime: string; size: number; created_at: string; password: string | null };
 
@@ -537,7 +642,7 @@ async function renderHome(url?: URL): Promise<Response> {
 </body>
 </html>`;
   // 管理页带登录态、内容每次都变，绝不能被浏览器或 CDN 缓存（否则会把别人的管理页缓存出去，版本号也会看着是旧的）
-  return new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
+  return new Response(html, { headers: { ...HTML_HEADERS, "cache-control": "no-store" } });
 }
 
 async function handleUpload(req: Request): Promise<Response> {
@@ -548,7 +653,14 @@ async function handleUpload(req: Request): Promise<Response> {
   if (!rawName || !req.body) {
     return Response.json({ error: "没有收到文件" }, { status: 400 });
   }
-  const name = decodeURIComponent(rawName);
+  // 文件名可能带 %xx，解不开就按原样用（以前非法序列会直接抛 500）；顺手截断，别让超长名字进数据库
+  let name: string;
+  try {
+    name = decodeURIComponent(rawName);
+  } catch {
+    name = rawName;
+  }
+  name = name.slice(0, 255);
   const mime = req.headers.get("x-file-type") || "application/octet-stream";
   const declared = Number(req.headers.get("content-length") || 0);
   if (declared > MAX_FILE_SIZE) {
@@ -598,7 +710,7 @@ async function handleUpload(req: Request): Promise<Response> {
 // 不经过服务器转发，绕开平台「60 秒内必须开始返回」的限制，大文件也能慢慢传完。
 async function handleUploadUrl(req: Request): Promise<Response> {
   const body = (await req.json()) as { name?: string; type?: string; size?: number };
-  const name = (body.name ?? "").trim();
+  const name = (body.name ?? "").trim().slice(0, 255);
   const size = Number(body.size ?? 0);
   if (!name || !(size > 0)) return Response.json({ error: "缺少文件信息" }, { status: 400 });
   if (size > MAX_FILE_SIZE) return Response.json({ error: `文件太大了，单个文件上限 ${fmtSize(MAX_FILE_SIZE)}` }, { status: 413 });
@@ -610,8 +722,8 @@ async function handleUploadUrl(req: Request): Promise<Response> {
 // 直传完成后浏览器回来登记：确认文件真的在桶里，再把信息写进数据库
 async function handleComplete(req: Request): Promise<Response> {
   const body = (await req.json()) as { id?: string; name?: string; type?: string; size?: number };
-  const id = (body.id ?? "").trim();
-  const name = (body.name ?? "").trim();
+  const id = (body.id ?? "").trim().slice(0, 64);
+  const name = (body.name ?? "").trim().slice(0, 255);
   if (!id || !name) return Response.json({ error: "缺少文件信息" }, { status: 400 });
   const obj = s3.file(id);
   if (!(await obj.exists())) return Response.json({ error: "文件还没传完" }, { status: 400 });
@@ -621,7 +733,7 @@ async function handleComplete(req: Request): Promise<Response> {
 }
 
 // 网站登录页：设了登录密码后，没登录的人打开首页先看到这个
-function renderLoginPage(wrong = false): Response {
+function renderLoginPage(wrong = false, msg?: string): Response {
   const html = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -654,52 +766,75 @@ function renderLoginPage(wrong = false): Response {
       <input type="password" name="password" placeholder="登录密码" autofocus>
       <button type="submit">登录</button>
     </form>
-    <div class="err">${wrong ? "[ERROR] 密码不对，再试一次" : ""}</div>
+    <div class="err">${esc(msg ?? (wrong ? "[ERROR] 密码不对，再试一次" : ""))}</div>
   </div>
   <div class="foot">v<b>${APP_VERSION}</b> · ${APP_BUILD} 构建</div>
 </div>
 </body>
 </html>`;
   // 登录页也带版本号，方便不进后台就能确认部署生效没有；同样不缓存，免得看到旧版本号
-  return new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
+  return new Response(html, { headers: { ...HTML_HEADERS, "cache-control": "no-store" } });
 }
 
-async function handleLogin(req: Request): Promise<Response> {
+// 会话 cookie：https 下带 Secure；HttpOnly 防 JS 读取；SameSite=Lax 挡住跨站表单提交
+function sessionCookie(req: Request, token: string, maxAge = 604800): string {
+  const secure = new URL(req.url).protocol === "https:" ? "; Secure" : "";
+  return `fs_admin=${token}; HttpOnly; Path=/; Max-Age=${maxAge}; SameSite=Lax${secure}`;
+}
+
+async function handleLogin(req: Request, ip: string): Promise<Response> {
+  const key = `login:${ip}`;
+  if (rateLimited(key)) return renderLoginPage(true, "尝试太频繁，请 5 分钟后再试");
   const form = await req.formData().catch(() => null);
   const pw = String(form?.get("password") ?? "");
-  if (!adminPwHash || hashPassword(pw) !== adminPwHash) return renderLoginPage(true);
+  if (!adminPwHash || !(await verifyAdminPw(pw, adminPwHash))) return renderLoginPage(true);
+  clearRate(key);
   return new Response(null, {
     status: 303,
-    headers: { location: "/", "set-cookie": `fs_admin=${adminToken()}; HttpOnly; Path=/; Max-Age=604800; SameSite=Lax` },
+    headers: { location: "/", "set-cookie": sessionCookie(req, issueSession()) },
   });
 }
 
 // 设置/修改网站登录密码：没设过就直接设（部署完先自己打开设好）；设过要先输对旧密码；新密码留空 = 取消
 async function handleSetPassword(req: Request): Promise<Response> {
   if (adminPwHash && !isAuthed(req)) return Response.json({ error: "需要先登录" }, { status: 401 });
+  // 还没设过密码时，这个接口对全世界开放。设了 SETUP_TOKEN 环境变量就必须带上，防止被人抢先设密码锁住站长
+  if (!adminPwHash) {
+    const expect = process.env.SETUP_TOKEN;
+    if (expect) {
+      const form0 = await req.clone().formData().catch(() => null);
+      const got = req.headers.get("x-setup-token") ?? String(form0?.get("setup") ?? "");
+      if (!timingSafeEq(got, expect)) return Response.json({ error: "首次设置需要 SETUP_TOKEN" }, { status: 403 });
+    }
+  }
   const form = await req.formData().catch(() => null);
   const oldPw = String(form?.get("old") ?? "");
   const newPw = String(form?.get("new") ?? "");
-  if (adminPwHash && hashPassword(oldPw) !== adminPwHash) {
+  if (adminPwHash && !(await verifyAdminPw(oldPw, adminPwHash))) {
     return Response.redirect(new URL("/?pwerr=1", req.url), 303);
   }
   if (newPw) {
-    adminPwHash = hashPassword(newPw);
+    adminPwHash = await Bun.password.hash(newPw);
     await sql`INSERT INTO site_config (key, value) VALUES ('admin_password', ${adminPwHash}) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`;
+    // 改了密码就把所有旧会话踢掉，只给当前这次发一张新的
+    sessions.clear();
     return new Response(null, {
       status: 303,
-      headers: { location: "/", "set-cookie": `fs_admin=${adminToken()}; HttpOnly; Path=/; Max-Age=604800; SameSite=Lax` },
+      headers: { location: "/", "set-cookie": sessionCookie(req, issueSession()) },
     });
   }
   adminPwHash = null;
   await sql`DELETE FROM site_config WHERE key = 'admin_password'`;
+  sessions.clear();
   return Response.redirect(new URL("/", req.url), 303);
 }
 
-function handleLogout(): Response {
+function handleLogout(req: Request): Response {
+  const token = readSession(req);
+  if (token) sessions.delete(token);
   return new Response(null, {
     status: 303,
-    headers: { location: "/", "set-cookie": "fs_admin=; HttpOnly; Path=/; Max-Age=0; SameSite=Lax" },
+    headers: { location: "/", "set-cookie": sessionCookie(req, "", 0) },
   });
 }
 
@@ -742,7 +877,7 @@ function renderPasswordPage(id: string, name: string, wrong = false, next?: stri
 </div>
 </body>
 </html>`;
-  return new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } });
+  return new Response(html, { headers: { ...HTML_HEADERS } });
 }
 
 // 给某个文件设/改/取消分享密码（在文件卡片上操作；存明文，方便点小眼睛查看，忘了也能找回来）
@@ -756,11 +891,20 @@ async function handleSetFilePassword(id: string, req: Request): Promise<Response
 }
 
 // 输对密码后给浏览器发一张通行证（cookie），之后下载/预览就不再拦
-async function handleUnlock(id: string, req: Request): Promise<Response> {
+async function handleUnlock(id: string, req: Request, ip: string): Promise<Response> {
   const rows = (await sql`SELECT name, password FROM file_meta WHERE id = ${id}`) as { name: string; password: string | null }[];
   if (rows.length === 0) return new Response("文件不存在", { status: 404 });
   const f = rows[0]!;
   const isJson = (req.headers.get("content-type") ?? "").includes("application/json");
+  // 分享密码通常很短，不限流等于让人在线爆破
+  const rateKey = `unlock:${ip}:${id}`;
+  if (rateLimited(rateKey)) {
+    if (isJson) return Response.json({ error: "尝试太频繁，请 5 分钟后再试" }, { status: 429 });
+    return new Response("尝试太频繁，请 5 分钟后再试", {
+      status: 429,
+      headers: { "content-type": "text/plain; charset=utf-8", "x-content-type-options": "nosniff" },
+    });
+  }
   let pw = "";
   let next = "";
   if (isJson) {
@@ -771,12 +915,14 @@ async function handleUnlock(id: string, req: Request): Promise<Response> {
     pw = String(form?.get("password") ?? "");
     next = String(form?.get("next") ?? "");
   }
-  // 新密码存明文直接比；旧版存的是哈希，也认（老文件不用重传）
-  if (!f.password || (pw !== f.password && hashPassword(pw) !== f.password)) {
+  // 新密码存明文直接比；旧版存的是哈希，也认（老文件不用重传）。比较走恒定时间，避免时序泄露
+  if (!f.password || (!timingSafeEq(pw, f.password) && !timingSafeEq(sha256Hex(pw), f.password))) {
     if (isJson) return Response.json({ error: "密码不对" }, { status: 401 });
     return renderPasswordPage(id, f.name, true, next);
   }
-  const cookie = `fs_unlock_${id}=${unlockToken(id, f.password)}; HttpOnly; Path=/; Max-Age=86400; SameSite=Lax`;
+  clearRate(rateKey);
+  const secure = new URL(req.url).protocol === "https:" ? "; Secure" : "";
+  const cookie = `fs_unlock_${id}=${unlockToken(id, f.password)}; HttpOnly; Path=/; Max-Age=86400; SameSite=Lax${secure}`;
   if (isJson) return Response.json({ ok: true }, { headers: { "set-cookie": cookie } });
   // 只认这个文件自己的分享页或直链，其余一律回分享页（避免被当成任意跳转用）
   const target = next === `/d/${id}` || next === `/f/${id}` ? next : `/f/${id}`;
@@ -834,7 +980,7 @@ function renderSharePage(id: string, f: { name: string; mime: string; size: numb
 </div>
 </body>
 </html>`;
-  return new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } });
+  return new Response(html, { headers: { ...HTML_HEADERS } });
 }
 
 // 三种取文件的方式：
@@ -869,8 +1015,12 @@ async function handleDownload(id: string, req: Request, mode: ServeMode): Promis
   if (mode === "page" && !new URL(req.url).searchParams.has("dl")) return renderSharePage(id, f);
   const inline = mode === "inline";
   const total = Number(f.size);
-  // /f/ 和 /d/ 是下载（attachment），/view/ 是预览（inline，浏览器直接打开）
-  const disposition = `${inline ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(f.name)}`;
+  // 内联预览只放行白名单里的类型，其余一律当附件下载；这样 text/html、svg 就不可能在本站执行
+  const inlineType = inline ? inlineMime(f.mime) : null;
+  const useInline = inline && inlineType !== null;
+  const contentType = useInline ? inlineType! : f.mime;
+  // /f/ 和 /d/ 是下载（attachment），/view/ 命中白名单才是预览（inline）
+  const disposition = `${useInline ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(f.name)}`;
   // 视频预览要能拖进度条，浏览器会发 Range 请求，只返回请求的那一段
   const range = req.headers.get("range");
   const m = range?.match(/^bytes=(\d*)-(\d*)$/);
@@ -882,13 +1032,15 @@ async function handleDownload(id: string, req: Request, mode: ServeMode): Promis
       end = total - 1;
     }
     end = Math.min(end, total - 1);
-    if (start > end || start >= total) {
-      return new Response(null, { status: 416, headers: { "content-range": `bytes */${total}` } });
+    // NaN / Infinity（客户端传了超长数字）直接判无效，别让它进到 slice 里
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= total) {
+      return new Response(null, { status: 416, headers: { ...FILE_HEADERS, "content-range": `bytes */${total}` } });
     }
     return new Response(obj.slice(start, end + 1).stream(), {
       status: 206,
       headers: {
-        "content-type": f.mime,
+        ...FILE_HEADERS,
+        "content-type": contentType,
         "content-length": String(end - start + 1),
         "content-range": `bytes ${start}-${end}/${total}`,
         "accept-ranges": "bytes",
@@ -899,7 +1051,8 @@ async function handleDownload(id: string, req: Request, mode: ServeMode): Promis
   // 流式下载：边从桶里读边发给浏览器，大文件不占内存
   return new Response(obj.stream(), {
     headers: {
-      "content-type": f.mime,
+      ...FILE_HEADERS,
+      "content-type": contentType,
       "content-length": String(total),
       "accept-ranges": "bytes",
       "content-disposition": disposition,
@@ -917,10 +1070,13 @@ Bun.serve({
   maxRequestBodySize: MAX_FILE_SIZE + 1024 * 1024,
   async fetch(req) {
     const url = new URL(req.url);
+    // 限流用的客户端地址：只认边缘代理透传的头。拿不到就留空，
+    // 限流会直接放行——宁可少一层，也不能把所有人当成同一个 IP 锁死
+    const ip = req.headers.get("x-forwarded-for")?.split(",")[0]!.trim() || req.headers.get("x-real-ip")?.trim() || "";
     try {
       // 登录/退出/设密码不设防（设密码时函数内部会校验旧密码）；分享链接（/f/、/view/、/unlock/）也不设防，别人点开就能看
-      if (req.method === "POST" && url.pathname === "/login") return await handleLogin(req);
-      if (req.method === "POST" && url.pathname === "/logout") return handleLogout();
+      if (req.method === "POST" && url.pathname === "/login") return await handleLogin(req, ip);
+      if (req.method === "POST" && url.pathname === "/logout") return handleLogout(req);
       if (req.method === "POST" && url.pathname === "/set-password") return await handleSetPassword(req);
       // 版本探测：不用登录，返回版本号和进程启动时间，用来确认部署有没有真的生效
       if (req.method === "GET" && url.pathname === "/version") {
@@ -935,7 +1091,7 @@ Bun.serve({
       if (req.method === "POST" && url.pathname === "/upload-url") return isAuthed(req) ? await handleUploadUrl(req) : Response.json({ error: "需要先登录" }, { status: 401 });
       if (req.method === "POST" && url.pathname === "/complete") return isAuthed(req) ? await handleComplete(req) : Response.json({ error: "需要先登录" }, { status: 401 });
       if (req.method === "POST" && url.pathname.startsWith("/set-file-password/")) return await handleSetFilePassword(url.pathname.slice(19), req);
-      if (req.method === "POST" && url.pathname.startsWith("/unlock/")) return await handleUnlock(url.pathname.slice(8), req);
+      if (req.method === "POST" && url.pathname.startsWith("/unlock/")) return await handleUnlock(url.pathname.slice(8), req, ip);
       if (req.method === "GET" && url.pathname.startsWith("/f/")) return await handleDownload(url.pathname.slice(3), req, "page");
       if (req.method === "GET" && url.pathname.startsWith("/d/")) return await handleDownload(url.pathname.slice(3), req, "download");
       if (req.method === "GET" && url.pathname.startsWith("/view/")) return await handleDownload(url.pathname.slice(6), req, "inline");
